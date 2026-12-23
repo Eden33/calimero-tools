@@ -48,11 +48,14 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.InvalidKeyException;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -70,6 +73,7 @@ import org.w3c.dom.Node;
 import net.lingala.zip4j.ZipFile;
 import net.lingala.zip4j.model.enums.EncryptionMethod;
 import tuwien.auto.calimero.GroupAddress;
+import tuwien.auto.calimero.GroupAddress.Presentation;
 import tuwien.auto.calimero.KNXFormatException;
 import tuwien.auto.calimero.datapoint.DatapointMap;
 import tuwien.auto.calimero.datapoint.StateDP;
@@ -85,6 +89,7 @@ public final class KnxProject {
 	private final Path project;
 	private final String name;
 	private volatile Document document; // assigned once with non-null
+	private volatile Presentation style; // from project.xml, null if missing or not a known style
 
 	public static List<Path> list(final Path dir) throws IOException {
 		try (var list = Files.list(dir)) {
@@ -112,15 +117,18 @@ public final class KnxProject {
 				root = path;
 
 				Document document = null;
+				Presentation style = null;
 				// check password protected project
 				if (path.toString().endsWith(".zip") && isProjectEncrypted(path))
 					; // delay parsing until decryption
 				else if (!Files.isDirectory(path))
 					throw new FileNotFoundException("no root directory found for parsing");
-				else
+				else {
+					style = readStyle(path);
 					document = parse(path);
+				}
 
-				return new KnxProject(root, name, document);
+				return new KnxProject(root, name, document, style);
 			}
 		}
 		catch (final IOException e) {
@@ -131,10 +139,11 @@ public final class KnxProject {
 		}
 	}
 
-	private KnxProject(final Path project, final String name, final Document document) {
+	private KnxProject(final Path project, final String name, final Document document, final Presentation style) {
 		this.project = project;
 		this.name = name;
 		this.document = document;
+		this.style = style;
 	}
 
 	public String name() { return name; }
@@ -150,6 +159,7 @@ public final class KnxProject {
 		final var to = Path.of(project.toString().replace(".zip", ""));
 		try {
 			unzip(project, to, projectPassword);
+			style = readStyle(to); // before finally deletes the temp directory
 			document = parse(to);
 		}
 		catch (final IOException e) {
@@ -185,6 +195,98 @@ public final class KnxProject {
 			datapoints.add(dp);
 		}
 		return datapoints;
+	}
+
+	/**
+	 * A Group Range of the project, with the ranges nested in it. A main group has its middle groups as
+	 * {@code subRanges}; a range without nested ranges (for example a main group of a 2-level project) has an empty
+	 * list. The start and end are raw 16-bit group address values.
+	 */
+	public record GroupRange(String name, int start, int end, List<GroupRange> subRanges) {}
+
+	/**
+	 * Returns the Group Address Style of the project, as stated in {@code project.xml}.
+	 *
+	 * @return the style, or empty if {@code project.xml} is missing or does not state a known style
+	 * @throws KnxSecureException if the project is encrypted and has not been decrypted yet
+	 */
+	public Optional<Presentation> groupAddressStyle() {
+		requireDecrypted();
+		return Optional.ofNullable(style);
+	}
+
+	/**
+	 * Returns the top-level Group Ranges of the project, in document order, each with its nested ranges.
+	 *
+	 * @return the Group Range tree, empty if the project has no Group Ranges
+	 * @throws KnxSecureException if the project is encrypted and has not been decrypted yet
+	 */
+	public List<GroupRange> groupRanges() {
+		requireDecrypted();
+		final var ranges = document.getElementsByTagName("GroupRanges");
+		return ranges.getLength() == 0 ? List.of() : parseGroupRanges(ranges.item(0));
+	}
+
+	/**
+	 * Returns the Group Addresses whose {@code Central} flag is set. The flag is independent of {@link #datapoints()}.
+	 *
+	 * @return the Central Group Addresses, empty if none is marked
+	 * @throws KNXFormatException if a Group Address in the project is invalid
+	 * @throws KnxSecureException if the project is encrypted and has not been decrypted yet
+	 */
+	public Set<GroupAddress> centralGroupAddresses() throws KNXFormatException {
+		requireDecrypted();
+		final var central = new HashSet<GroupAddress>();
+		final var groupAddresses = document.getElementsByTagName("GroupAddress");
+		final int length = groupAddresses.getLength();
+		for (int i = 0; i < length; i++) {
+			final var attributes = groupAddresses.item(i).getAttributes();
+			if (Boolean.parseBoolean(attribute(attributes, "Central", "false")))
+				central.add(new GroupAddress(attribute(attributes, "Address", "")));
+		}
+		return Set.copyOf(central);
+	}
+
+	private void requireDecrypted() {
+		if (encrypted())
+			throw new KnxSecureException("project \"" + this + "\" is encrypted");
+	}
+
+	private static List<GroupRange> parseGroupRanges(final Node parent) {
+		final var ranges = new ArrayList<GroupRange>();
+		for (var node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
+			if (node.getNodeType() != Node.ELEMENT_NODE || !"GroupRange".equals(node.getNodeName()))
+				continue;
+			final var attributes = node.getAttributes();
+			ranges.add(new GroupRange(attribute(attributes, "Name", ""),
+					Integer.parseInt(attribute(attributes, "RangeStart", "0")),
+					Integer.parseInt(attribute(attributes, "RangeEnd", "0")),
+					parseGroupRanges(node)));
+		}
+		return List.copyOf(ranges);
+	}
+
+	// A broken project.xml must not stop the upload, so a failure is logged and the style stays unknown.
+	private static Presentation readStyle(final Path dir) {
+		final var file = dir.resolve("project.xml");
+		if (!Files.isRegularFile(file))
+			return null;
+		try {
+			final var information = parseFile(file).getElementsByTagName("ProjectInformation");
+			if (information.getLength() == 0)
+				return null;
+			final var value = attribute(information.item(0).getAttributes(), "GroupAddressStyle", "");
+			return switch (value) {
+				case "ThreeLevel" -> Presentation.ThreeLevelStyle;
+				case "TwoLevel" -> Presentation.TwoLevelStyle;
+				case "Free" -> Presentation.FreeStyle;
+				default -> null;
+			};
+		}
+		catch (final Exception e) {
+			LoggerFactory.getLogger("calimero.tools.knxproject").warn("reading group address style from {}", file, e);
+			return null;
+		}
 	}
 
 	@Override
@@ -236,11 +338,13 @@ public final class KnxProject {
 	}
 
 	private static Document parse(final Path path) throws Exception {
-		final Path parse = path.resolve("0.xml");
+		return parseFile(path.resolve("0.xml"));
+	}
 
+	private static Document parseFile(final Path file) throws Exception {
 		final var builderFactory = DocumentBuilderFactory.newInstance();
 		final var builder = builderFactory.newDocumentBuilder();
-		return builder.parse(parse.toFile());
+		return builder.parse(file.toFile());
 	}
 
 	private static String attribute(final NamedNodeMap attributes, final String name, final String defaultValue) {
